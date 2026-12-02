@@ -239,4 +239,151 @@ func TestGoogleCalendarHandler_RBAC_Callback_And_Isolation(t *testing.T) {
 	if wCross.Code != http.StatusNotFound {
 		t.Fatalf("esperava 404 para retry cross-tenant, obteve %d", wCross.Code)
 	}
+
+	// 6. Habilita sincronização, lista calendários, lista falhas, reenfileira retry (400 e 200) e desconecta
+	enableBody, _ := json.Marshal(map[string]interface{}{
+		"is_enabled":  true,
+		"calendar_id": "primary",
+	})
+	reqEnable, _ := http.NewRequest(http.MethodPut, "/api/v1/admin/integrations/google-calendar/settings", bytes.NewReader(enableBody))
+	reqEnable.Header.Set("Authorization", "Bearer "+tokAdminT1)
+	reqEnable.Header.Set("Content-Type", "application/json")
+	wEnable := httptest.NewRecorder()
+	engine.ServeHTTP(wEnable, reqEnable)
+	if wEnable.Code != http.StatusOK {
+		t.Fatalf("esperava 200 ao habilitar sync, obteve %d: %s", wEnable.Code, wEnable.Body.String())
+	}
+
+	// GET /calendars
+	reqCals, _ := http.NewRequest(http.MethodGet, "/api/v1/admin/integrations/google-calendar/calendars", nil)
+	reqCals.Header.Set("Authorization", "Bearer "+tokAdminT1)
+	wCals := httptest.NewRecorder()
+	engine.ServeHTTP(wCals, reqCals)
+	if wCals.Code != http.StatusOK || !strings.Contains(wCals.Body.String(), "Principal") {
+		t.Fatalf("GET /calendars inesperado: code=%d body=%s", wCals.Code, wCals.Body.String())
+	}
+
+	// Seed de falha e GET /failures
+	_ = repo.UpsertAppointmentCalendarSync(context.Background(), &domain.AppointmentCalendarSync{
+		ID:            uuid.New(),
+		TenantID:      t1ID,
+		AppointmentID: aptT1,
+		Provider:      domain.CalendarProviderGoogle,
+		SyncStatus:    domain.CalendarSyncStatusFailed,
+		LastAction:    domain.CalendarSyncActionCreate,
+		AttemptCount:  2,
+		LastError:     "google 503",
+	})
+
+	reqFail, _ := http.NewRequest(http.MethodGet, "/api/v1/admin/integrations/google-calendar/failures", nil)
+	reqFail.Header.Set("Authorization", "Bearer "+tokAdminT1)
+	wFail := httptest.NewRecorder()
+	engine.ServeHTTP(wFail, reqFail)
+	if wFail.Code != http.StatusOK || !strings.Contains(wFail.Body.String(), "google 503") {
+		t.Fatalf("GET /failures inesperado: code=%d body=%s", wFail.Code, wFail.Body.String())
+	}
+
+	// POST /syncs/:appointment_id/retry (400 para UUID inválido, 200 para válido)
+	reqRetryBad, _ := http.NewRequest(http.MethodPost, "/api/v1/admin/integrations/google-calendar/syncs/not-a-uuid/retry", nil)
+	reqRetryBad.Header.Set("Authorization", "Bearer "+tokAdminT1)
+	wRetryBad := httptest.NewRecorder()
+	engine.ServeHTTP(wRetryBad, reqRetryBad)
+	if wRetryBad.Code != http.StatusBadRequest {
+		t.Fatalf("esperava 400 para appointment_id inválido, obteve %d", wRetryBad.Code)
+	}
+
+	reqRetryOK, _ := http.NewRequest(http.MethodPost, "/api/v1/admin/integrations/google-calendar/syncs/"+aptT1.String()+"/retry", nil)
+	reqRetryOK.Header.Set("Authorization", "Bearer "+tokAdminT1)
+	wRetryOK := httptest.NewRecorder()
+	engine.ServeHTTP(wRetryOK, reqRetryOK)
+	if wRetryOK.Code != http.StatusOK {
+		t.Fatalf("esperava 200 para retry válido, obteve %d: %s", wRetryOK.Code, wRetryOK.Body.String())
+	}
+
+	// POST /disconnect e retry posterior deve retornar 400
+	reqDisc, _ := http.NewRequest(http.MethodPost, "/api/v1/admin/integrations/google-calendar/disconnect", nil)
+	reqDisc.Header.Set("Authorization", "Bearer "+tokAdminT1)
+	wDisc := httptest.NewRecorder()
+	engine.ServeHTTP(wDisc, reqDisc)
+	if wDisc.Code != http.StatusOK {
+		t.Fatalf("esperava 200 em POST /disconnect, obteve %d: %s", wDisc.Code, wDisc.Body.String())
+	}
+
+	reqRetryDisc, _ := http.NewRequest(http.MethodPost, "/api/v1/admin/integrations/google-calendar/syncs/"+aptT1.String()+"/retry", nil)
+	reqRetryDisc.Header.Set("Authorization", "Bearer "+tokAdminT1)
+	wRetryDisc := httptest.NewRecorder()
+	engine.ServeHTTP(wRetryDisc, reqRetryDisc)
+	if wRetryDisc.Code != http.StatusBadRequest {
+		t.Fatalf("esperava 400 para retry após disconnect, obteve %d", wRetryDisc.Code)
+	}
+}
+
+func TestGoogleCalendarHandler_AdminGlobal_And_SubscriptionGatekeeper(t *testing.T) {
+	engine, repo, jwtSvc := setupGoogleCalendarHandlerTestApp(t)
+	passHash, _ := hash.HashPassword("123456")
+
+	planID := uuid.New()
+	_ = repo.CreatePlan(context.Background(), &domain.Plan{ID: planID, Name: "Pro", Price: 99, IsActive: true})
+
+	tActiveID := uuid.New()
+	tInactiveID := uuid.New()
+	_ = repo.CreateTenant(context.Background(), &domain.Tenant{ID: tActiveID, Slug: "barber-ok", Name: "Barber OK", IsActive: true})
+	_ = repo.CreateTenant(context.Background(), &domain.Tenant{ID: tInactiveID, Slug: "barber-pending", Name: "Barber Pending", IsActive: true})
+	_ = repo.CreateSubscription(context.Background(), &domain.Subscription{ID: uuid.New(), TenantID: tActiveID, PlanID: planID, Status: domain.SubscriptionStatusActive, BillingCycle: domain.CycleMonthly, Price: 99})
+	_ = repo.CreateSubscription(context.Background(), &domain.Subscription{ID: uuid.New(), TenantID: tInactiveID, PlanID: planID, Status: domain.SubscriptionStatusOverdue, BillingCycle: domain.CycleMonthly, Price: 99})
+
+	globalAdmin := domain.User{ID: uuid.New(), TenantID: nil, Name: "Super Admin", Email: "global@gcal.com", PasswordHash: passHash, Role: domain.RoleAdminGlobal, IsActive: true}
+	adminInactive := domain.User{ID: uuid.New(), TenantID: &tInactiveID, Name: "Admin Pending", Email: "pending@gcal.com", PasswordHash: passHash, Role: domain.RoleAdminTenant, IsActive: true}
+	_ = repo.CreateUser(context.Background(), &globalAdmin)
+	_ = repo.CreateUser(context.Background(), &adminInactive)
+
+	tokGlobal, _ := jwtSvc.GenerateToken(&globalAdmin)
+	tokInactive, _ := jwtSvc.GenerateToken(&adminInactive)
+
+	// 1. ADMIN_GLOBAL sem ?tenant_id= recebe 400 Bad Request (NUNCA 401!)
+	reqNoTenant, _ := http.NewRequest(http.MethodGet, "/api/v1/admin/integrations/google-calendar/status", nil)
+	reqNoTenant.Header.Set("Authorization", "Bearer "+tokGlobal)
+	wNoTenant := httptest.NewRecorder()
+	engine.ServeHTTP(wNoTenant, reqNoTenant)
+	if wNoTenant.Code != http.StatusBadRequest {
+		t.Fatalf("esperava 400 para ADMIN_GLOBAL sem tenant_id (nunca 401), obteve %d: %s", wNoTenant.Code, wNoTenant.Body.String())
+	}
+
+	// 2. ADMIN_GLOBAL com ?tenant_id= inválido recebe 400 Bad Request
+	reqInvalidTenant, _ := http.NewRequest(http.MethodGet, "/api/v1/admin/integrations/google-calendar/status?tenant_id=abc", nil)
+	reqInvalidTenant.Header.Set("Authorization", "Bearer "+tokGlobal)
+	wInvalidTenant := httptest.NewRecorder()
+	engine.ServeHTTP(wInvalidTenant, reqInvalidTenant)
+	if wInvalidTenant.Code != http.StatusBadRequest {
+		t.Fatalf("esperava 400 para tenant_id inválido, obteve %d", wInvalidTenant.Code)
+	}
+
+	// 3. ADMIN_GLOBAL com ?tenant_id= válido recebe 200 OK
+	reqWithTenant, _ := http.NewRequest(http.MethodGet, "/api/v1/admin/integrations/google-calendar/status?tenant_id="+tActiveID.String(), nil)
+	reqWithTenant.Header.Set("Authorization", "Bearer "+tokGlobal)
+	wWithTenant := httptest.NewRecorder()
+	engine.ServeHTTP(wWithTenant, reqWithTenant)
+	if wWithTenant.Code != http.StatusOK {
+		t.Fatalf("esperava 200 para ADMIN_GLOBAL com tenant_id, obteve %d: %s", wWithTenant.Code, wWithTenant.Body.String())
+	}
+
+	// 4. RequireActiveSubscription bloqueia ADMIN_TENANT com assinatura OVERDUE (403)
+	reqBlocked, _ := http.NewRequest(http.MethodGet, "/api/v1/admin/integrations/google-calendar/status", nil)
+	reqBlocked.Header.Set("Authorization", "Bearer "+tokInactive)
+	wBlocked := httptest.NewRecorder()
+	engine.ServeHTTP(wBlocked, reqBlocked)
+	if wBlocked.Code != http.StatusForbidden {
+		t.Fatalf("esperava 403 pelo Gatekeeper RequireActiveSubscription para assinatura OVERDUE, obteve %d: %s", wBlocked.Code, wBlocked.Body.String())
+	}
+
+	// 5. UpdateSettings com calendar_id inválido retorna 400
+	badCalBody, _ := json.Marshal(map[string]string{"calendar_id": "../evil"})
+	reqBadCal, _ := http.NewRequest(http.MethodPut, "/api/v1/admin/integrations/google-calendar/settings?tenant_id="+tActiveID.String(), bytes.NewReader(badCalBody))
+	reqBadCal.Header.Set("Authorization", "Bearer "+tokGlobal)
+	reqBadCal.Header.Set("Content-Type", "application/json")
+	wBadCal := httptest.NewRecorder()
+	engine.ServeHTTP(wBadCal, reqBadCal)
+	if wBadCal.Code != http.StatusBadRequest {
+		t.Fatalf("esperava 400 para calendar_id inválido, obteve %d: %s", wBadCal.Code, wBadCal.Body.String())
+	}
 }

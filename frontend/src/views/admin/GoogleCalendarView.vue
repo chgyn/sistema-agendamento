@@ -64,7 +64,40 @@
       <button @click="errorMessage = ''" class="text-xs text-rose-500 hover:text-rose-700 dark:text-rose-400 dark:hover:text-white cursor-pointer">✕</button>
     </div>
 
-    <div v-if="loadingStatus" class="saas-card p-8 flex items-center justify-center gap-3 text-sm text-gray-500 dark:text-zinc-400">
+    <!-- Seletor de Estabelecimento para ADMIN_GLOBAL -->
+    <div v-if="authStore.isGlobalAdmin" class="saas-card p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-purple-500/10 border border-purple-500/20 flex items-center justify-center text-purple-600 dark:text-purple-400 shrink-0">
+          <Building2 class="w-5 h-5" />
+        </div>
+        <div>
+          <div class="text-sm font-bold text-[#202224] dark:text-white">Estabelecimento (Admin Global)</div>
+          <p class="text-xs text-[#718096] dark:text-zinc-400">
+            Selecione o estabelecimento para gerenciar credenciais OAuth e sincronização do Google Calendar.
+          </p>
+        </div>
+      </div>
+
+      <div class="w-full sm:w-80">
+        <select
+          v-model="selectedTenantId"
+          @change="onTenantChange"
+          :disabled="loadingTenants"
+          class="w-full bg-gray-50 dark:bg-[#14151c] border border-gray-200 dark:border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-[#202224] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#4880FF]/40"
+        >
+          <option value="">Selecione um estabelecimento...</option>
+          <option v-for="tenant in tenantsList" :key="tenant.id" :value="tenant.id">
+            {{ tenant.name }} (/{{ tenant.slug }})
+          </option>
+        </select>
+      </div>
+    </div>
+
+    <div v-if="authStore.isGlobalAdmin && !selectedTenantId" class="saas-card p-8 text-center text-sm text-gray-500 dark:text-zinc-400">
+      Selecione um estabelecimento acima para visualizar e configurar a integração com o Google Calendar.
+    </div>
+
+    <div v-else-if="loadingStatus" class="saas-card p-8 flex items-center justify-center gap-3 text-sm text-gray-500 dark:text-zinc-400">
       <RefreshCw class="w-5 h-5 animate-spin text-[#4880FF]" />
       <span>Carregando configurações do Google Calendar...</span>
     </div>
@@ -458,6 +491,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import api from '../../services/api'
+import { useAuthStore } from '../../stores/auth'
 import {
   CalendarCheck2,
   CheckCircle2,
@@ -473,6 +507,7 @@ import {
   ExternalLink,
   Sliders,
   AlertTriangle,
+  Building2,
 } from 'lucide-vue-next'
 
 interface CalendarItem {
@@ -497,6 +532,12 @@ interface FailureItem {
 
 const route = useRoute()
 const router = useRouter()
+const authStore = useAuthStore()
+
+const tenantsList = ref<Array<{ id: string; name: string; slug: string }>>([])
+const selectedTenantId = ref('')
+const loadingTenants = ref(false)
+const GLOBAL_TENANT_STORAGE_KEY = 'gcal_selected_tenant_id'
 
 const loadingStatus = ref(true)
 const savingCredentials = ref(false)
@@ -579,7 +620,71 @@ function applyStatusResponse(data: any) {
   syncForm.calendar_id = statusData.calendar_id
 }
 
+function getTenantParams(): Record<string, string> | undefined {
+  if (authStore.isGlobalAdmin && selectedTenantId.value) {
+    return { tenant_id: selectedTenantId.value }
+  }
+  return undefined
+}
+
+function resetStatusState() {
+  statusData.google_client_id = ''
+  statusData.has_client_secret = false
+  statusData.has_credentials = false
+  statusData.redirect_uri = ''
+  statusData.is_enabled = false
+  statusData.status = 'DISCONNECTED'
+  statusData.google_account_email = ''
+  statusData.calendar_id = 'primary'
+  statusData.calendar_summary = ''
+  statusData.last_sync_at = null
+  statusData.last_error = ''
+  statusData.failed_syncs_count = 0
+  credentialsForm.google_client_id = ''
+  credentialsForm.google_client_secret = ''
+  syncForm.is_enabled = false
+  syncForm.calendar_id = 'primary'
+  calendars.value = []
+  failures.value = []
+}
+
+async function loadTenants() {
+  if (!authStore.isGlobalAdmin) return
+  loadingTenants.value = true
+  try {
+    const res = await api.get('/admin/tenants')
+    tenantsList.value = res.data?.data || []
+  } catch (err: any) {
+    errorMessage.value = err.response?.data?.error || 'Erro ao carregar lista de estabelecimentos.'
+  } finally {
+    loadingTenants.value = false
+  }
+}
+
+async function onTenantChange() {
+  errorMessage.value = ''
+  successMessage.value = ''
+  confirmDisconnect.value = false
+  resetStatusState()
+
+  if (selectedTenantId.value) {
+    sessionStorage.setItem(GLOBAL_TENANT_STORAGE_KEY, selectedTenantId.value)
+    await loadStatus()
+  } else {
+    sessionStorage.removeItem(GLOBAL_TENANT_STORAGE_KEY)
+    loadingStatus.value = false
+  }
+}
+
 function handleOAuthQueryParams() {
+  if (authStore.isGlobalAdmin) {
+    const queryTenant = route.query.tenant_id as string | undefined
+    selectedTenantId.value = queryTenant || sessionStorage.getItem(GLOBAL_TENANT_STORAGE_KEY) || ''
+    if (selectedTenantId.value) {
+      sessionStorage.setItem(GLOBAL_TENANT_STORAGE_KEY, selectedTenantId.value)
+    }
+  }
+
   const oauthStatus = route.query.status as string | undefined
   const reason = route.query.reason as string | undefined
   if (!oauthStatus) return
@@ -599,12 +704,19 @@ function handleOAuthQueryParams() {
   router.replace({ query: {} })
 }
 
-async function loadStatus() {
+async function loadStatus(fetchCalendars = true) {
+  if (authStore.isGlobalAdmin && !selectedTenantId.value) {
+    loadingStatus.value = false
+    return
+  }
+
   loadingStatus.value = true
   try {
-    const res = await api.get('/admin/integrations/google-calendar/status')
+    const res = await api.get('/admin/integrations/google-calendar/status', {
+      params: getTenantParams(),
+    })
     applyStatusResponse(res.data?.data)
-    if (statusData.status === 'CONNECTED') {
+    if (fetchCalendars && statusData.status === 'CONNECTED') {
       await loadCalendars()
     }
     await loadFailures()
@@ -617,21 +729,32 @@ async function loadStatus() {
 
 async function loadCalendars() {
   if (statusData.status !== 'CONNECTED') return
+  if (authStore.isGlobalAdmin && !selectedTenantId.value) return
   loadingCalendars.value = true
   try {
-    const res = await api.get('/admin/integrations/google-calendar/calendars')
+    const res = await api.get('/admin/integrations/google-calendar/calendars', {
+      params: getTenantParams(),
+    })
     calendars.value = res.data?.data || []
   } catch (err: any) {
-    errorMessage.value = err.response?.data?.error || 'Erro ao carregar calendários da conta Google.'
+    const apiErr: string = err.response?.data?.error || ''
+    errorMessage.value = apiErr || 'Erro ao carregar calendários da conta Google.'
+    const normalized = apiErr.toLowerCase()
+    if (normalized.includes('expirad') || normalized.includes('revogad') || normalized.includes('expired')) {
+      await loadStatus(false)
+    }
   } finally {
     loadingCalendars.value = false
   }
 }
 
 async function loadFailures() {
+  if (authStore.isGlobalAdmin && !selectedTenantId.value) return
   loadingFailures.value = true
   try {
-    const res = await api.get('/admin/integrations/google-calendar/failures')
+    const res = await api.get('/admin/integrations/google-calendar/failures', {
+      params: getTenantParams(),
+    })
     failures.value = res.data?.data || []
   } catch {
     // Silencioso no carregamento inicial caso não haja falhas
@@ -663,7 +786,9 @@ async function saveCredentials() {
     if (credentialsForm.google_client_secret.trim() !== '') {
       payload.google_client_secret = credentialsForm.google_client_secret.trim()
     }
-    const res = await api.put('/admin/integrations/google-calendar/settings', payload)
+    const res = await api.put('/admin/integrations/google-calendar/settings', payload, {
+      params: getTenantParams(),
+    })
     applyStatusResponse(res.data?.data)
     credentialsForm.google_client_secret = ''
     successMessage.value = 'Credenciais OAuth salvas com sucesso!'
@@ -678,7 +803,9 @@ async function connectGoogle() {
   errorMessage.value = ''
   connecting.value = true
   try {
-    const res = await api.get('/admin/integrations/google-calendar/auth-url')
+    const res = await api.get('/admin/integrations/google-calendar/auth-url', {
+      params: getTenantParams(),
+    })
     const authUrl = res.data?.data?.auth_url
     if (!authUrl) {
       throw new Error('URL de autorização não retornada pela API.')
@@ -695,11 +822,13 @@ async function disconnectAccount() {
   successMessage.value = ''
   disconnecting.value = true
   try {
-    await api.post('/admin/integrations/google-calendar/disconnect')
+    await api.post('/admin/integrations/google-calendar/disconnect', null, {
+      params: getTenantParams(),
+    })
     confirmDisconnect.value = false
     calendars.value = []
     successMessage.value = 'Conta Google desconectada com sucesso.'
-    await loadStatus()
+    await loadStatus(false)
   } catch (err: any) {
     errorMessage.value = err.response?.data?.error || 'Erro ao desconectar conta Google.'
   } finally {
@@ -713,11 +842,25 @@ async function saveSyncSettings() {
   savingSyncSettings.value = true
   try {
     const selectedCal = calendars.value.find(c => c.id === syncForm.calendar_id)
-    const summary = selectedCal ? selectedCal.summary : (syncForm.calendar_id === 'primary' ? 'Agenda Principal' : '')
-    const res = await api.put('/admin/integrations/google-calendar/settings', {
+    let summary = ''
+    if (selectedCal) {
+      summary = selectedCal.summary
+    } else if (syncForm.calendar_id === 'primary') {
+      summary = 'Agenda Principal'
+    } else if (syncForm.calendar_id === statusData.calendar_id) {
+      summary = statusData.calendar_summary
+    }
+
+    const payload: Record<string, any> = {
       is_enabled: syncForm.is_enabled,
       calendar_id: syncForm.calendar_id,
-      calendar_summary: summary,
+    }
+    if (summary !== '' || selectedCal || syncForm.calendar_id === 'primary') {
+      payload.calendar_summary = summary
+    }
+
+    const res = await api.put('/admin/integrations/google-calendar/settings', payload, {
+      params: getTenantParams(),
     })
     applyStatusResponse(res.data?.data)
     successMessage.value = 'Configurações de sincronização salvas com sucesso!'
@@ -734,7 +877,9 @@ async function retrySync(appointmentId: string) {
   successMessage.value = ''
   retryingId.value = appointmentId
   try {
-    await api.post(`/admin/integrations/google-calendar/syncs/${appointmentId}/retry`)
+    await api.post(`/admin/integrations/google-calendar/syncs/${appointmentId}/retry`, null, {
+      params: getTenantParams(),
+    })
     successMessage.value = 'Sincronização reenfileirada! Aguarde alguns instantes e atualize a lista.'
     await loadFailures()
   } catch (err: any) {
@@ -760,6 +905,9 @@ function formatDateTime(iso: string): string {
 
 onMounted(async () => {
   handleOAuthQueryParams()
+  if (authStore.isGlobalAdmin) {
+    await loadTenants()
+  }
   await loadStatus()
 })
 </script>

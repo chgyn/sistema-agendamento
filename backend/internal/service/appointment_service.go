@@ -199,5 +199,8 @@ func (s *AppointmentService) enqueueGoogleCalendarSync(ctx context.Context, tena
 	syncRec.SyncStatus = domain.CalendarSyncStatusFailed
 	syncRec.LastAction = action
 	syncRec.LastError = "Falha ao enfileirar sincronização: " + err.Error()
-	_ = s.googleCalRepo.UpsertAppointmentCalendarSync(ctx, syncRec)
+	if saveErr := s.googleCalRepo.UpsertAppointmentCalendarSync(ctx, syncRec); saveErr != nil {
+		log.Printf("⚠️ [AppointmentService] Falha ao registrar status FAILED do Google Calendar (tenant=%s apt=%s): %v",
+			tenantID, appointmentID, saveErr)
+	}
 }

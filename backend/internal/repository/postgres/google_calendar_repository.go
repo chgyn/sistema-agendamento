@@ -65,6 +65,22 @@ func (r *Repository) UpsertGoogleCalendarConfig(ctx context.Context, cfg *domain
 	}).Create(cfg).Error
 }
 
+// UpdateGoogleCalendarSyncMeta atualiza apenas metadados operacionais de sincronização sem sobrescrever tokens, credenciais ou status
+func (r *Repository) UpdateGoogleCalendarSyncMeta(ctx context.Context, tenantID uuid.UUID, lastSyncAt *time.Time, lastError string) error {
+	updates := map[string]interface{}{
+		"last_error": lastError,
+		"updated_at": time.Now(),
+	}
+	if lastSyncAt != nil {
+		updates["last_sync_at"] = *lastSyncAt
+	}
+
+	return r.db.WithContext(ctx).
+		Model(&domain.TenantGoogleCalendarConfig{}).
+		Where("tenant_id = ?", tenantID).
+		Updates(updates).Error
+}
+
 func (r *Repository) GetAppointmentCalendarSync(ctx context.Context, tenantID, appointmentID uuid.UUID, provider domain.CalendarSyncProvider) (*domain.AppointmentCalendarSync, error) {
 	var syncRec domain.AppointmentCalendarSync
 	err := r.db.WithContext(ctx).

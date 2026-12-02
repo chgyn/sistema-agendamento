@@ -140,4 +140,31 @@ func TestGoogleCalendarRepository_MultiTenantIsolationAndFailures(t *testing.T) 
 	if failuresT1[0].Appointment == nil || failuresT1[0].Appointment.Customer == nil || failuresT1[0].Appointment.Customer.Name != "Carlos" {
 		t.Errorf("esperava preload de Appointment/Customer no ListFailedCalendarSyncs, obteve %+v", failuresT1[0].Appointment)
 	}
+
+	// UpdateGoogleCalendarSyncMeta preserva tokens, segredo e status
+	cfg1.AccessTokenEncrypted = "enc-access-new"
+	cfg1.RefreshTokenEncrypted = "enc-refresh-new"
+	if err := repo.UpsertGoogleCalendarConfig(ctx, cfg1); err != nil {
+		t.Fatalf("upsert tokens cfg1 falhou: %v", err)
+	}
+
+	syncTime := time.Now().Truncate(time.Second)
+	if err := repo.UpdateGoogleCalendarSyncMeta(ctx, t1, &syncTime, "aviso temporário"); err != nil {
+		t.Fatalf("UpdateGoogleCalendarSyncMeta com erro falhou: %v", err)
+	}
+	afterErr, _ := repo.GetGoogleCalendarConfigByTenantID(ctx, t1)
+	if afterErr.LastError != "aviso temporário" || afterErr.LastSyncAt == nil ||
+		afterErr.AccessTokenEncrypted != "enc-access-new" || afterErr.RefreshTokenEncrypted != "enc-refresh-new" ||
+		afterErr.Status != domain.GoogleCalendarStatusConnected || !afterErr.IsEnabled {
+		t.Fatalf("UpdateGoogleCalendarSyncMeta alterou campos indevidos: %+v", afterErr)
+	}
+
+	// Passando lastSyncAt=nil limpa last_error mantendo last_sync_at existente
+	if err := repo.UpdateGoogleCalendarSyncMeta(ctx, t1, nil, ""); err != nil {
+		t.Fatalf("UpdateGoogleCalendarSyncMeta limpeza de erro falhou: %v", err)
+	}
+	afterClear, _ := repo.GetGoogleCalendarConfigByTenantID(ctx, t1)
+	if afterClear.LastError != "" || afterClear.LastSyncAt == nil {
+		t.Fatalf("esperava LastError vazio e LastSyncAt preservado, obteve err=%q sync=%v", afterClear.LastError, afterClear.LastSyncAt)
+	}
 }

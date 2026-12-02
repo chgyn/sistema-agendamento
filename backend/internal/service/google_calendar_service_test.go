@@ -2,10 +2,14 @@ package service
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +18,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
+	"github.com/sistema-agendamento/backend/internal/crypto"
 	"github.com/sistema-agendamento/backend/internal/domain"
 	"github.com/sistema-agendamento/backend/internal/integrations/googlecalendar"
 	"github.com/sistema-agendamento/backend/internal/queue"
@@ -279,33 +284,46 @@ func TestGoogleCalendarService_OAuthStateSecurityAndEncryption(t *testing.T) {
 
 	// 2) Adulteração cross-tenant no payload (substitui tenant1 por tenant2 mantendo assinatura de tenant1)
 	stateParts := strings.Split(validState, ".")
-	tamperedCrossPayload, _ := json.Marshal(oauthStatePayload{
-		TenantID: tenant2,
-		UserID:   user1,
-		Nonce:    "cross-tenant-nonce",
-		Exp:      time.Now().Add(5 * time.Minute).Unix(),
+	tamperedCrossPayload, _ := json.Marshal(map[string]interface{}{
+		"tenant_id": tenant2.String(),
+		"user_id":   user1.String(),
+		"nonce":     "cross-tenant-nonce",
+		"exp":       time.Now().Add(5 * time.Minute).Unix(),
 	})
 	fakePayload := base64URLEncode(tamperedCrossPayload)
 	if _, err := svc.HandleCallback(ctx, "code-1", fakePayload+"."+stateParts[1]); !errors.Is(err, domain.ErrInvalidOAuthState) {
 		t.Fatalf("esperava ErrInvalidOAuthState para payload adulterado, obteve %v", err)
 	}
 
-	// 3) State expirado manualmente
-	expiredState, _ := svc.generateOAuthState(ctx, tenant1, user1)
-	expParts := strings.Split(expiredState, ".")
-	// Cria payload expirado assinado com a mesma chave para testar checagem de exp
-	expiredJSON, _ := json.Marshal(oauthStatePayload{
-		TenantID: tenant1,
-		UserID:   user1,
-		Nonce:    "nonce123",
-		Exp:      time.Now().Add(-1 * time.Minute).Unix(),
+	// 3) State expirado (exp no passado, assinado com testJWTSecret) e nonce expirado no store
+	expiredJSON, _ := json.Marshal(map[string]interface{}{
+		"tenant_id": tenant1.String(),
+		"user_id":   user1.String(),
+		"nonce":     "nonce-expired",
+		"exp":       time.Now().Add(-1 * time.Minute).Unix(),
 	})
-	_ = expParts
 	expiredB64 := base64URLEncode(expiredJSON)
-	expiredSigned := expiredB64 + "." + svc.signStatePayload(expiredB64)
+	expiredSigned := expiredB64 + "." + signTestHMAC(expiredB64, testJWTSecret)
 	if _, err := svc.HandleCallback(ctx, "code-1", expiredSigned); !errors.Is(err, domain.ErrInvalidOAuthState) {
 		t.Fatalf("esperava ErrInvalidOAuthState para state expirado, obteve %v", err)
 	}
+
+	// Nonce ausente/expirado no stateStore (simulando TTL expirado no Redis após GetAuthURL)
+	authURLToExpire, err := svc.GetAuthURL(ctx, tenant1, user1)
+	if err != nil {
+		t.Fatalf("GetAuthURL para expiração falhou: %v", err)
+	}
+	expiredFromStoreState := extractStateFromAuthURL(t, authURLToExpire)
+	stateStore.Clear()
+	// Re-gera validState no store antes de prosseguir para o passo 4
+	if _, err := svc.HandleCallback(ctx, "code-1", expiredFromStoreState); !errors.Is(err, domain.ErrInvalidOAuthState) {
+		t.Fatalf("esperava ErrInvalidOAuthState quando nonce expirou no store, obteve %v", err)
+	}
+	authURL, err = svc.GetAuthURL(ctx, tenant1, user1)
+	if err != nil {
+		t.Fatalf("GetAuthURL falhou: %v", err)
+	}
+	validState = extractStateFromAuthURL(t, authURL)
 
 	// 4) Callback válido conecta tenant1 e cifra access/refresh tokens
 	gotTenant, err := svc.HandleCallback(ctx, "code-1", validState)
@@ -381,14 +399,20 @@ func TestGoogleCalendarService_SyncIdempotencyAndReconciliation(t *testing.T) {
 	stateStore := newMockOAuthStateStore()
 	svc := NewGoogleCalendarService(repo, repo, provider, &mockEnqueuer{}, stateStore, testJWTSecret, testEncKey, "https://cb.test")
 
-	// Configura e conecta tenant
+	// Configura e conecta tenant via métodos públicos (GetAuthURL + HandleCallback)
 	cid, csec := "cid-sync", "csec-sync"
 	_, _ = svc.UpdateSettings(ctx, tenantID, domain.UpdateGoogleCalendarSettingsDTO{
 		GoogleClientID:     &cid,
 		GoogleClientSecret: &csec,
 	})
-	state, _ := svc.generateOAuthState(ctx, tenantID, uuid.New())
-	_, _ = svc.HandleCallback(ctx, "code-ok", state)
+	authURL, err := svc.GetAuthURL(ctx, tenantID, uuid.New())
+	if err != nil {
+		t.Fatalf("GetAuthURL falhou: %v", err)
+	}
+	_, err = svc.HandleCallback(ctx, "code-ok", extractStateFromAuthURL(t, authURL))
+	if err != nil {
+		t.Fatalf("HandleCallback falhou: %v", err)
+	}
 
 	// Com is_enabled=false -> no-op silencioso
 	if err := svc.SyncAppointment(ctx, tenantID, apt.ID, domain.CalendarSyncActionCreate); err != nil {
@@ -400,21 +424,22 @@ func TestGoogleCalendarService_SyncIdempotencyAndReconciliation(t *testing.T) {
 
 	// Habilita integração
 	enabled := true
-	_, err := svc.UpdateSettings(ctx, tenantID, domain.UpdateGoogleCalendarSettingsDTO{IsEnabled: &enabled})
+	_, err = svc.UpdateSettings(ctx, tenantID, domain.UpdateGoogleCalendarSettingsDTO{IsEnabled: &enabled})
 	if err != nil {
 		t.Fatalf("erro ao ativar integração: %v", err)
 	}
 
-	// 1) Primeira criação -> usa ID determinístico "af..." e PrivateProps
+	// 1) Primeira criação -> usa ID base32hex válido (^af[a-v0-9]{32}$) e PrivateProps
 	if err := svc.SyncAppointment(ctx, tenantID, apt.ID, domain.CalendarSyncActionCreate); err != nil {
 		t.Fatalf("SyncAppointment create falhou: %v", err)
 	}
 	if len(provider.createCalls) != 1 {
 		t.Fatalf("esperava 1 CreateEvent, obteve %d", len(provider.createCalls))
 	}
-	detID := deterministicGoogleEventID(apt.ID)
-	if provider.createCalls[0].EventID != detID {
-		t.Errorf("esperava ID determinístico %s, obteve %s", detID, provider.createCalls[0].EventID)
+	eventID := provider.createCalls[0].EventID
+	validEventIDRe := regexp.MustCompile(`^af[a-v0-9]{32}$`)
+	if !validEventIDRe.MatchString(eventID) {
+		t.Errorf("EventID inválido para Google Calendar (esperava ^af[a-v0-9]{32}$): %s", eventID)
 	}
 	if provider.createCalls[0].PrivateProps["agende_facil_appointment_id"] != apt.ID.String() {
 		t.Errorf("PrivateProps ausente")
@@ -445,7 +470,7 @@ func TestGoogleCalendarService_SyncIdempotencyAndReconciliation(t *testing.T) {
 	if err := svc.SyncAppointment(ctx, tenantID, apt.ID, domain.CalendarSyncActionUpdate); err != nil {
 		t.Fatalf("SyncAppointment mudança de calendário falhou: %v", err)
 	}
-	if len(provider.deleteCalls) != 1 || provider.deleteCalls[0] != "primary:"+detID {
+	if len(provider.deleteCalls) != 1 || provider.deleteCalls[0] != "primary:"+eventID {
 		t.Fatalf("esperava delete no calendário antigo primary, obteve %v", provider.deleteCalls)
 	}
 	if len(provider.createCalls) != 2 {
@@ -628,4 +653,304 @@ func TestCentralization_AppointmentServiceAndAIChatService(t *testing.T) {
 
 func base64URLEncode(b []byte) string {
 	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func signTestHMAC(payloadB64, secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(payloadB64))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func extractStateFromAuthURL(t *testing.T, rawURL string) string {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatalf("URL OAuth inválida %q: %v", rawURL, err)
+	}
+	st := u.Query().Get("state")
+	if st == "" {
+		t.Fatalf("parâmetro state ausente na URL: %s", rawURL)
+	}
+	return st
+}
+
+func (s *mockOAuthStateStore) Clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data = make(map[string]string)
+}
+
+func setupConnectedTenantForSyncTests(t *testing.T, db *gorm.DB, repo *postgres.Repository, provider *mockCalendarProvider, enqueuer CalendarSyncEnqueuer) (*GoogleCalendarService, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID) {
+	t.Helper()
+	ctx := context.Background()
+	tenantID := uuid.New()
+	proID, svcID, custID := seedAppointmentFixtures(t, db, tenantID)
+
+	svc := NewGoogleCalendarService(repo, repo, provider, enqueuer, newMockOAuthStateStore(), testJWTSecret, testEncKey, "https://cb.test")
+	cid, csec := "cid-test", "csec-test"
+	if _, err := svc.UpdateSettings(ctx, tenantID, domain.UpdateGoogleCalendarSettingsDTO{
+		GoogleClientID:     &cid,
+		GoogleClientSecret: &csec,
+	}); err != nil {
+		t.Fatalf("UpdateSettings falhou: %v", err)
+	}
+	authURL, err := svc.GetAuthURL(ctx, tenantID, uuid.New())
+	if err != nil {
+		t.Fatalf("GetAuthURL falhou: %v", err)
+	}
+	if _, err := svc.HandleCallback(ctx, "code-ok", extractStateFromAuthURL(t, authURL)); err != nil {
+		t.Fatalf("HandleCallback falhou: %v", err)
+	}
+	enabled := true
+	if _, err := svc.UpdateSettings(ctx, tenantID, domain.UpdateGoogleCalendarSettingsDTO{IsEnabled: &enabled}); err != nil {
+		t.Fatalf("habilitar integração falhou: %v", err)
+	}
+	return svc, tenantID, proID, svcID, custID
+}
+
+func TestGoogleCalendarService_TokenRefreshAndConcurrentDisconnectSafety(t *testing.T) {
+	t.Run("refresh de token durante SyncAppointment preserva novos tokens cifrados sem sobrescrita", func(t *testing.T) {
+		db, repo := setupServiceTestDB(t)
+		ctx := context.Background()
+		provider := &mockCalendarProvider{
+			refreshFn: func(ctx context.Context, clientID, clientSecret, refreshToken string) (*domain.OAuthTokenResponse, error) {
+				return &domain.OAuthTokenResponse{
+					AccessToken:  "fresh-access-token-2",
+					RefreshToken: "rotated-refresh-token-2",
+					ExpiresIn:    7200,
+				}, nil
+			},
+		}
+		svc, tenantID, proID, svcID, custID := setupConnectedTenantForSyncTests(t, db, repo, provider, &mockEnqueuer{})
+
+		// Força access token expirado no banco
+		cfgBefore, _ := repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
+		past := time.Now().Add(-10 * time.Minute)
+		cfgBefore.TokenExpiresAt = &past
+		if err := repo.UpsertGoogleCalendarConfig(ctx, cfgBefore); err != nil {
+			t.Fatalf("erro ao expirar token no seed: %v", err)
+		}
+
+		apt := &domain.Appointment{
+			ID: uuid.New(), TenantID: tenantID, ProfessionalID: proID, ServiceID: svcID, CustomerID: custID,
+			StartAt: time.Now().Add(2 * time.Hour), EndAt: time.Now().Add(3 * time.Hour),
+			DurationMinutes: 60, TotalPrice: 50, Status: domain.StatusConfirmed,
+		}
+		_ = db.Create(apt).Error
+
+		if err := svc.SyncAppointment(ctx, tenantID, apt.ID, domain.CalendarSyncActionCreate); err != nil {
+			t.Fatalf("SyncAppointment com refresh falhou: %v", err)
+		}
+
+		cfgAfter, err := repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
+		if err != nil || cfgAfter == nil {
+			t.Fatalf("falha ao recarregar config: %v", err)
+		}
+		if cfgAfter.LastSyncAt == nil || cfgAfter.LastError != "" {
+			t.Fatalf("esperava LastSyncAt preenchido e LastError vazio, obteve sync=%v err=%q", cfgAfter.LastSyncAt, cfgAfter.LastError)
+		}
+
+		decAccess, err := crypto.Decrypt(cfgAfter.AccessTokenEncrypted, testEncKey)
+		if err != nil || decAccess != "fresh-access-token-2" {
+			t.Fatalf("access token recém-renovado foi sobrescrito ou perdido! obteve %q err=%v", decAccess, err)
+		}
+		decRefresh, err := crypto.Decrypt(cfgAfter.RefreshTokenEncrypted, testEncKey)
+		if err != nil || decRefresh != "rotated-refresh-token-2" {
+			t.Fatalf("refresh token rotacionado foi sobrescrito ou perdido! obteve %q err=%v", decRefresh, err)
+		}
+		if cfgAfter.TokenExpiresAt == nil || time.Until(*cfgAfter.TokenExpiresAt) < 30*time.Minute {
+			t.Fatalf("token_expires_at não foi preservado: %v", cfgAfter.TokenExpiresAt)
+		}
+	})
+
+	t.Run("Disconnect concorrente com SyncAppointment não reativa status CONNECTED", func(t *testing.T) {
+		db, repo := setupServiceTestDB(t)
+		ctx := context.Background()
+		var svcRef *GoogleCalendarService
+		var tenantID uuid.UUID
+
+		provider := &mockCalendarProvider{
+			createEventFn: func(ctx context.Context, accessToken, calendarID string, event domain.CalendarEventInput) (string, error) {
+				// Simula Disconnect concorrente enquanto SyncAppointment executa chamada externa
+				if err := svcRef.Disconnect(ctx, tenantID); err != nil {
+					return "", err
+				}
+				return event.EventID, nil
+			},
+		}
+		svc, tID, proID, svcID, custID := setupConnectedTenantForSyncTests(t, db, repo, provider, &mockEnqueuer{})
+		svcRef = svc
+		tenantID = tID
+
+		apt := &domain.Appointment{
+			ID: uuid.New(), TenantID: tenantID, ProfessionalID: proID, ServiceID: svcID, CustomerID: custID,
+			StartAt: time.Now().Add(2 * time.Hour), EndAt: time.Now().Add(3 * time.Hour),
+			DurationMinutes: 60, TotalPrice: 50, Status: domain.StatusConfirmed,
+		}
+		_ = db.Create(apt).Error
+
+		if err := svc.SyncAppointment(ctx, tenantID, apt.ID, domain.CalendarSyncActionCreate); err != nil {
+			t.Fatalf("SyncAppointment falhou: %v", err)
+		}
+
+		cfgAfter, _ := repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
+		if cfgAfter.Status != domain.GoogleCalendarStatusDisconnected || cfgAfter.IsEnabled {
+			t.Fatalf("SyncAppointment sobrescreveu Disconnect concorrente! status=%s is_enabled=%v", cfgAfter.Status, cfgAfter.IsEnabled)
+		}
+		if cfgAfter.AccessTokenEncrypted != "" || cfgAfter.RefreshTokenEncrypted != "" {
+			t.Fatalf("SyncAppointment restaurou tokens após Disconnect concorrente!")
+		}
+	})
+}
+
+func TestGoogleCalendarService_Retry401_Recreate404_And_ManualRetry(t *testing.T) {
+	t.Run("retry automático após 401 ErrTokenUnauthorized no SyncAppointment", func(t *testing.T) {
+		db, repo := setupServiceTestDB(t)
+		ctx := context.Background()
+		var seenTokens []string
+
+		provider := &mockCalendarProvider{
+			createEventFn: func(ctx context.Context, accessToken, calendarID string, event domain.CalendarEventInput) (string, error) {
+				seenTokens = append(seenTokens, accessToken)
+				if accessToken == "access-token-plain" {
+					return "", googlecalendar.ErrTokenUnauthorized
+				}
+				return event.EventID, nil
+			},
+			refreshFn: func(ctx context.Context, clientID, clientSecret, refreshToken string) (*domain.OAuthTokenResponse, error) {
+				return &domain.OAuthTokenResponse{
+					AccessToken: "access-after-401",
+					ExpiresIn:   3600,
+				}, nil
+			},
+		}
+		svc, tenantID, proID, svcID, custID := setupConnectedTenantForSyncTests(t, db, repo, provider, &mockEnqueuer{})
+
+		apt := &domain.Appointment{
+			ID: uuid.New(), TenantID: tenantID, ProfessionalID: proID, ServiceID: svcID, CustomerID: custID,
+			StartAt: time.Now().Add(2 * time.Hour), EndAt: time.Now().Add(3 * time.Hour),
+			DurationMinutes: 60, TotalPrice: 50, Status: domain.StatusConfirmed,
+		}
+		_ = db.Create(apt).Error
+
+		if err := svc.SyncAppointment(ctx, tenantID, apt.ID, domain.CalendarSyncActionCreate); err != nil {
+			t.Fatalf("SyncAppointment deveria recuperar de 401: %v", err)
+		}
+		if len(seenTokens) != 2 || seenTokens[0] != "access-token-plain" || seenTokens[1] != "access-after-401" {
+			t.Fatalf("sequência de tokens no retry 401 inesperada: %v", seenTokens)
+		}
+		cfgAfter, _ := repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
+		decAccess, _ := crypto.Decrypt(cfgAfter.AccessTokenEncrypted, testEncKey)
+		if decAccess != "access-after-401" || cfgAfter.LastSyncAt == nil {
+			t.Fatalf("esperava token atualizado após 401 e LastSyncAt gravado, obteve token=%q sync=%v", decAccess, cfgAfter.LastSyncAt)
+		}
+	})
+
+	t.Run("recriação após 404/410 em UpdateEvent, RetryAppointmentSync e limpeza em COMPLETED/NO_SHOW", func(t *testing.T) {
+		db, repo := setupServiceTestDB(t)
+		ctx := context.Background()
+		enq := &mockEnqueuer{}
+		provider := &mockCalendarProvider{}
+		svc, tenantID, proID, svcID, custID := setupConnectedTenantForSyncTests(t, db, repo, provider, enq)
+
+		apt := &domain.Appointment{
+			ID: uuid.New(), TenantID: tenantID, ProfessionalID: proID, ServiceID: svcID, CustomerID: custID,
+			StartAt: time.Now().Add(2 * time.Hour), EndAt: time.Now().Add(3 * time.Hour),
+			DurationMinutes: 60, TotalPrice: 50, Status: domain.StatusConfirmed,
+		}
+		_ = db.Create(apt).Error
+
+		// Cria evento inicial
+		if err := svc.SyncAppointment(ctx, tenantID, apt.ID, domain.CalendarSyncActionCreate); err != nil {
+			t.Fatalf("SyncAppointment inicial falhou: %v", err)
+		}
+		firstSync, _ := repo.GetAppointmentCalendarSync(ctx, tenantID, apt.ID, domain.CalendarProviderGoogle)
+		firstEventID := firstSync.ExternalEventID
+
+		// Simula evento apagado externamente (404/410) no UpdateEvent -> deve recriar com novo ID válido
+		provider.updateEventFn = func(ctx context.Context, accessToken, calendarID, eventID string, event domain.CalendarEventInput) (string, error) {
+			return "", googlecalendar.ErrEventNotFound
+		}
+		if err := svc.SyncAppointment(ctx, tenantID, apt.ID, domain.CalendarSyncActionUpdate); err != nil {
+			t.Fatalf("SyncAppointment com ErrEventNotFound falhou: %v", err)
+		}
+		recreatedSync, _ := repo.GetAppointmentCalendarSync(ctx, tenantID, apt.ID, domain.CalendarProviderGoogle)
+		validEventIDRe := regexp.MustCompile(`^af[a-v0-9]{32}$`)
+		if recreatedSync.ExternalEventID == "" || recreatedSync.ExternalEventID == firstEventID || !validEventIDRe.MatchString(recreatedSync.ExternalEventID) {
+			t.Fatalf("esperava novo EventID válido após 404/410, obteve %q (anterior %q)", recreatedSync.ExternalEventID, firstEventID)
+		}
+		if recreatedSync.LastAction != domain.CalendarSyncActionCreate || recreatedSync.SyncStatus != domain.CalendarSyncStatusSynced {
+			t.Fatalf("esperava LastAction=CREATE e SyncStatus=SYNCED, obteve %s/%s", recreatedSync.LastAction, recreatedSync.SyncStatus)
+		}
+
+		// RetryAppointmentSync quando existe ExternalEventID -> UPDATE
+		if err := svc.RetryAppointmentSync(ctx, tenantID, apt.ID); err != nil {
+			t.Fatalf("RetryAppointmentSync update falhou: %v", err)
+		}
+		if len(enq.payloads) != 1 || enq.payloads[0].Action != domain.CalendarSyncActionUpdate {
+			t.Fatalf("esperava payload UPDATE em RetryAppointmentSync, obteve %+v", enq.payloads)
+		}
+
+		// RetryAppointmentSync quando ExternalEventID vazio -> CREATE
+		recreatedSync.ExternalEventID = ""
+		recreatedSync.SyncStatus = domain.CalendarSyncStatusFailed
+		recreatedSync.LastError = "timeout"
+		_ = repo.UpsertAppointmentCalendarSync(ctx, recreatedSync)
+		if err := svc.RetryAppointmentSync(ctx, tenantID, apt.ID); err != nil {
+			t.Fatalf("RetryAppointmentSync create falhou: %v", err)
+		}
+		if len(enq.payloads) != 2 || enq.payloads[1].Action != domain.CalendarSyncActionCreate {
+			t.Fatalf("esperava payload CREATE em RetryAppointmentSync, obteve %+v", enq.payloads)
+		}
+
+		// Se o agendamento passar a COMPLETED com registro FAILED, SyncAppointment limpa a falha sem erro
+		_ = repo.UpdateAppointmentStatus(ctx, tenantID, apt.ID, domain.StatusCompleted, "Admin", "Finalizado")
+		if err := svc.SyncAppointment(ctx, tenantID, apt.ID, domain.CalendarSyncActionUpdate); err != nil {
+			t.Fatalf("SyncAppointment para COMPLETED falhou: %v", err)
+		}
+		afterCompleted, _ := repo.GetAppointmentCalendarSync(ctx, tenantID, apt.ID, domain.CalendarProviderGoogle)
+		if afterCompleted.SyncStatus == domain.CalendarSyncStatusFailed || afterCompleted.LastError != "" {
+			t.Fatalf("esperava falha limpa para agendamento COMPLETED, obteve status=%s err=%q", afterCompleted.SyncStatus, afterCompleted.LastError)
+		}
+
+		// RetryAppointmentSync para agendamento CANCELLED -> DELETE
+		_ = repo.UpdateAppointmentStatus(ctx, tenantID, apt.ID, domain.StatusCancelled, "Admin", "Cancelado")
+		if err := svc.RetryAppointmentSync(ctx, tenantID, apt.ID); err != nil {
+			t.Fatalf("RetryAppointmentSync delete falhou: %v", err)
+		}
+		if len(enq.payloads) != 3 || enq.payloads[2].Action != domain.CalendarSyncActionDelete {
+			t.Fatalf("esperava payload DELETE em RetryAppointmentSync, obteve %+v", enq.payloads)
+		}
+	})
+}
+
+func TestGoogleCalendarService_ValidationAndCryptoErrors(t *testing.T) {
+	_, repo := setupServiceTestDB(t)
+	ctx := context.Background()
+	provider := &mockCalendarProvider{}
+
+	// 1. Erro de crypto.Encrypt ao salvar secret com encryptionKey vazia
+	svcEmptyKey := NewGoogleCalendarService(repo, repo, provider, nil, newMockOAuthStateStore(), testJWTSecret, "", "https://cb.test")
+	cid, csec := "cid-err", "csec-err"
+	_, err := svcEmptyKey.UpdateSettings(ctx, uuid.New(), domain.UpdateGoogleCalendarSettingsDTO{
+		GoogleClientID:     &cid,
+		GoogleClientSecret: &csec,
+	})
+	if !errors.Is(err, crypto.ErrEmptyKey) {
+		t.Fatalf("esperava erro de crypto.Encrypt (ErrEmptyKey), obteve %v", err)
+	}
+
+	// 2. Validação de calendar_id inválido (".", "..", "/", "\", caracteres de controle)
+	svc := NewGoogleCalendarService(repo, repo, provider, nil, newMockOAuthStateStore(), testJWTSecret, testEncKey, "https://cb.test")
+	tenantID := uuid.New()
+	invalidCalIDs := []string{".", "..", "foo/bar", `foo\bar`, "cal\x00id", "cal\nid", "cal\x7fid"}
+	for _, badID := range invalidCalIDs {
+		cal := badID
+		_, err := svc.UpdateSettings(ctx, tenantID, domain.UpdateGoogleCalendarSettingsDTO{
+			CalendarID: &cal,
+		})
+		if !errors.Is(err, domain.ErrInvalidCalendarID) {
+			t.Errorf("calendar_id %q deveria falhar com ErrInvalidCalendarID, obteve: %v", badID, err)
+		}
+	}
 }

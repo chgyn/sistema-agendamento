@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -109,12 +110,12 @@ func NewGoogleCalendarService(
 func (s *GoogleCalendarService) GetStatus(ctx context.Context, tenantID uuid.UUID) (*domain.GoogleCalendarConfigResponseDTO, error) {
 	cfg, err := s.repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("falha ao consultar configuração do Google Calendar: %w", err)
 	}
 
 	failedCount, err := s.repo.CountFailedCalendarSyncs(ctx, tenantID, domain.CalendarProviderGoogle)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("falha ao contar falhas de sincronização do Google Calendar: %w", err)
 	}
 
 	if cfg == nil {
@@ -154,7 +155,7 @@ func (s *GoogleCalendarService) GetStatus(ctx context.Context, tenantID uuid.UUI
 func (s *GoogleCalendarService) UpdateSettings(ctx context.Context, tenantID uuid.UUID, dto domain.UpdateGoogleCalendarSettingsDTO) (*domain.GoogleCalendarConfigResponseDTO, error) {
 	cfg, err := s.repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("falha ao consultar configuração do Google Calendar: %w", err)
 	}
 	if cfg == nil {
 		cfg = &domain.TenantGoogleCalendarConfig{
@@ -198,9 +199,16 @@ func (s *GoogleCalendarService) UpdateSettings(ctx context.Context, tenantID uui
 	}
 
 	if dto.CalendarID != nil {
-		calID := strings.TrimSpace(*dto.CalendarID)
+		rawCalID := *dto.CalendarID
+		if hasControlChars(rawCalID) {
+			return nil, fmt.Errorf("%w: contém caracteres de controle inválidos", domain.ErrInvalidCalendarID)
+		}
+		calID := strings.TrimSpace(rawCalID)
 		if calID == "" {
 			calID = "primary"
+		}
+		if err := validateCalendarID(calID); err != nil {
+			return nil, err
 		}
 		cfg.CalendarID = calID
 	}
@@ -221,7 +229,7 @@ func (s *GoogleCalendarService) UpdateSettings(ctx context.Context, tenantID uui
 	}
 
 	if err := s.repo.UpsertGoogleCalendarConfig(ctx, cfg); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("falha ao salvar configurações do Google Calendar: %w", err)
 	}
 
 	return s.GetStatus(ctx, tenantID)
@@ -231,7 +239,7 @@ func (s *GoogleCalendarService) UpdateSettings(ctx context.Context, tenantID uui
 func (s *GoogleCalendarService) GetAuthURL(ctx context.Context, tenantID, userID uuid.UUID) (string, error) {
 	cfg, err := s.repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("falha ao consultar configuração do Google Calendar: %w", err)
 	}
 	if cfg == nil || strings.TrimSpace(cfg.GoogleClientID) == "" || cfg.GoogleClientSecretEncrypted == "" {
 		return "", domain.ErrGoogleCalendarNotConfigured
@@ -262,7 +270,7 @@ func (s *GoogleCalendarService) HandleCallback(ctx context.Context, code, state 
 
 	cfg, err := s.repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
 	if err != nil {
-		return tenantID, err
+		return tenantID, fmt.Errorf("falha ao consultar configuração do Google Calendar: %w", err)
 	}
 	if cfg == nil || strings.TrimSpace(cfg.GoogleClientID) == "" || cfg.GoogleClientSecretEncrypted == "" {
 		return tenantID, domain.ErrGoogleCalendarNotConfigured
@@ -277,16 +285,20 @@ func (s *GoogleCalendarService) HandleCallback(ctx context.Context, code, state 
 	if err != nil {
 		cfg.Status = domain.GoogleCalendarStatusError
 		cfg.LastError = err.Error()
-		_ = s.repo.UpsertGoogleCalendarConfig(ctx, cfg)
-		return tenantID, err
+		if saveErr := s.repo.UpsertGoogleCalendarConfig(ctx, cfg); saveErr != nil {
+			log.Printf("⚠️ [GoogleCalendarService] Falha ao registrar erro no ExchangeCode (tenant=%s): %v", tenantID, saveErr)
+		}
+		return tenantID, fmt.Errorf("falha ao trocar código OAuth Google: %w", err)
 	}
 
 	email, err := s.provider.GetUserEmail(ctx, tokenResp.AccessToken)
 	if err != nil {
 		cfg.Status = domain.GoogleCalendarStatusError
 		cfg.LastError = err.Error()
-		_ = s.repo.UpsertGoogleCalendarConfig(ctx, cfg)
-		return tenantID, err
+		if saveErr := s.repo.UpsertGoogleCalendarConfig(ctx, cfg); saveErr != nil {
+			log.Printf("⚠️ [GoogleCalendarService] Falha ao registrar erro no GetUserEmail (tenant=%s): %v", tenantID, saveErr)
+		}
+		return tenantID, fmt.Errorf("falha ao obter e-mail da conta Google: %w", err)
 	}
 
 	encAccess, err := crypto.Encrypt(tokenResp.AccessToken, s.encryptionKey)
@@ -320,7 +332,7 @@ func (s *GoogleCalendarService) HandleCallback(ctx context.Context, code, state 
 	cfg.LastError = ""
 
 	if err := s.repo.UpsertGoogleCalendarConfig(ctx, cfg); err != nil {
-		return tenantID, err
+		return tenantID, fmt.Errorf("falha ao salvar tokens do Google Calendar: %w", err)
 	}
 
 	return tenantID, nil
@@ -330,19 +342,29 @@ func (s *GoogleCalendarService) HandleCallback(ctx context.Context, code, state 
 func (s *GoogleCalendarService) Disconnect(ctx context.Context, tenantID uuid.UUID) error {
 	cfg, err := s.repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
 	if err != nil {
-		return err
+		return fmt.Errorf("falha ao consultar configuração do Google Calendar: %w", err)
 	}
 	if cfg == nil {
 		return nil
 	}
 
 	if cfg.RefreshTokenEncrypted != "" {
-		if token, err := crypto.Decrypt(cfg.RefreshTokenEncrypted, s.encryptionKey); err == nil && token != "" {
-			_ = s.provider.RevokeToken(ctx, token)
+		token, decErr := crypto.Decrypt(cfg.RefreshTokenEncrypted, s.encryptionKey)
+		if decErr != nil {
+			log.Printf("⚠️ [GoogleCalendarService] Falha ao decifrar refresh token no Disconnect (tenant=%s): %v", tenantID, decErr)
+		} else if token != "" {
+			if revErr := s.provider.RevokeToken(ctx, token); revErr != nil {
+				log.Printf("⚠️ [GoogleCalendarService] Falha best-effort ao revogar refresh token (tenant=%s): %v", tenantID, revErr)
+			}
 		}
 	} else if cfg.AccessTokenEncrypted != "" {
-		if token, err := crypto.Decrypt(cfg.AccessTokenEncrypted, s.encryptionKey); err == nil && token != "" {
-			_ = s.provider.RevokeToken(ctx, token)
+		token, decErr := crypto.Decrypt(cfg.AccessTokenEncrypted, s.encryptionKey)
+		if decErr != nil {
+			log.Printf("⚠️ [GoogleCalendarService] Falha ao decifrar access token no Disconnect (tenant=%s): %v", tenantID, decErr)
+		} else if token != "" {
+			if revErr := s.provider.RevokeToken(ctx, token); revErr != nil {
+				log.Printf("⚠️ [GoogleCalendarService] Falha best-effort ao revogar access token (tenant=%s): %v", tenantID, revErr)
+			}
 		}
 	}
 
@@ -354,7 +376,10 @@ func (s *GoogleCalendarService) Disconnect(ctx context.Context, tenantID uuid.UU
 	cfg.Status = domain.GoogleCalendarStatusDisconnected
 	cfg.LastError = ""
 
-	return s.repo.UpsertGoogleCalendarConfig(ctx, cfg)
+	if err := s.repo.UpsertGoogleCalendarConfig(ctx, cfg); err != nil {
+		return fmt.Errorf("falha ao salvar desconexão do Google Calendar: %w", err)
+	}
+	return nil
 }
 
 // GetValidAccessToken retorna um access_token válido do tenant, renovando via refresh_token quando necessário
@@ -365,7 +390,7 @@ func (s *GoogleCalendarService) GetValidAccessToken(ctx context.Context, tenantI
 func (s *GoogleCalendarService) getAccessToken(ctx context.Context, tenantID uuid.UUID, forceRefresh bool) (string, error) {
 	cfg, err := s.repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("falha ao consultar configuração do Google Calendar: %w", err)
 	}
 	if cfg == nil {
 		return "", domain.ErrGoogleCalendarNotConnected
@@ -390,7 +415,9 @@ func (s *GoogleCalendarService) getAccessToken(ctx context.Context, tenantID uui
 	if cfg.RefreshTokenEncrypted == "" {
 		cfg.Status = domain.GoogleCalendarStatusExpired
 		cfg.LastError = domain.ErrGoogleCalendarAuthExpired.Error()
-		_ = s.repo.UpsertGoogleCalendarConfig(ctx, cfg)
+		if saveErr := s.repo.UpsertGoogleCalendarConfig(ctx, cfg); saveErr != nil {
+			log.Printf("⚠️ [GoogleCalendarService] Falha ao marcar status EXPIRED sem refresh token (tenant=%s): %v", tenantID, saveErr)
+		}
 		return "", domain.ErrGoogleCalendarAuthExpired
 	}
 
@@ -403,7 +430,9 @@ func (s *GoogleCalendarService) getAccessToken(ctx context.Context, tenantID uui
 	if err != nil || refreshToken == "" {
 		cfg.Status = domain.GoogleCalendarStatusExpired
 		cfg.LastError = domain.ErrGoogleCalendarAuthExpired.Error()
-		_ = s.repo.UpsertGoogleCalendarConfig(ctx, cfg)
+		if saveErr := s.repo.UpsertGoogleCalendarConfig(ctx, cfg); saveErr != nil {
+			log.Printf("⚠️ [GoogleCalendarService] Falha ao marcar status EXPIRED após erro ao decifrar refresh token (tenant=%s): %v", tenantID, saveErr)
+		}
 		return "", domain.ErrGoogleCalendarAuthExpired
 	}
 
@@ -412,9 +441,11 @@ func (s *GoogleCalendarService) getAccessToken(ctx context.Context, tenantID uui
 		if errors.Is(err, domain.ErrGoogleCalendarAuthExpired) {
 			cfg.Status = domain.GoogleCalendarStatusExpired
 			cfg.LastError = err.Error()
-			_ = s.repo.UpsertGoogleCalendarConfig(ctx, cfg)
+			if saveErr := s.repo.UpsertGoogleCalendarConfig(ctx, cfg); saveErr != nil {
+				log.Printf("⚠️ [GoogleCalendarService] Falha ao marcar status EXPIRED após invalid_grant (tenant=%s): %v", tenantID, saveErr)
+			}
 		}
-		return "", err
+		return "", fmt.Errorf("falha ao renovar token OAuth Google: %w", err)
 	}
 
 	encAccess, err := crypto.Encrypt(tokenResp.AccessToken, s.encryptionKey)
@@ -424,9 +455,11 @@ func (s *GoogleCalendarService) getAccessToken(ctx context.Context, tenantID uui
 	cfg.AccessTokenEncrypted = encAccess
 
 	if tokenResp.RefreshToken != "" {
-		if encRefresh, err := crypto.Encrypt(tokenResp.RefreshToken, s.encryptionKey); err == nil {
-			cfg.RefreshTokenEncrypted = encRefresh
+		encRefresh, err := crypto.Encrypt(tokenResp.RefreshToken, s.encryptionKey)
+		if err != nil {
+			return "", fmt.Errorf("erro ao criptografar refresh token: %w", err)
 		}
+		cfg.RefreshTokenEncrypted = encRefresh
 	}
 
 	expiresIn := tokenResp.ExpiresIn
@@ -439,7 +472,7 @@ func (s *GoogleCalendarService) getAccessToken(ctx context.Context, tenantID uui
 	cfg.LastError = ""
 
 	if err := s.repo.UpsertGoogleCalendarConfig(ctx, cfg); err != nil {
-		return "", err
+		return "", fmt.Errorf("falha ao persistir access token renovado: %w", err)
 	}
 
 	return tokenResp.AccessToken, nil
@@ -452,22 +485,23 @@ func (s *GoogleCalendarService) ListCalendars(ctx context.Context, tenantID uuid
 		return nil, err
 	}
 
-	calendars, err := s.provider.ListCalendars(ctx, accessToken)
-	if errors.Is(err, googlecalendar.ErrTokenUnauthorized) {
-		accessToken, refreshErr := s.getAccessToken(ctx, tenantID, true)
-		if refreshErr != nil {
-			return nil, refreshErr
-		}
-		return s.provider.ListCalendars(ctx, accessToken)
+	var calendars []domain.GoogleCalendarItemDTO
+	err = s.callWithTokenRefresh(ctx, tenantID, accessToken, func(token string) error {
+		var listErr error
+		calendars, listErr = s.provider.ListCalendars(ctx, token)
+		return listErr
+	})
+	if err != nil {
+		return nil, fmt.Errorf("falha ao listar calendários do Google Calendar: %w", err)
 	}
-	return calendars, err
+	return calendars, nil
 }
 
 // ListFailures retorna os agendamentos com falha de sincronização no tenant
 func (s *GoogleCalendarService) ListFailures(ctx context.Context, tenantID uuid.UUID) ([]domain.AppointmentCalendarSyncDTO, error) {
 	records, err := s.repo.ListFailedCalendarSyncs(ctx, tenantID, domain.CalendarProviderGoogle)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("falha ao listar falhas de sincronização: %w", err)
 	}
 
 	result := make([]domain.AppointmentCalendarSyncDTO, 0, len(records))
@@ -501,12 +535,12 @@ func (s *GoogleCalendarService) ListFailures(ctx context.Context, tenantID uuid.
 func (s *GoogleCalendarService) RetryAppointmentSync(ctx context.Context, tenantID, appointmentID uuid.UUID) error {
 	apt, err := s.aptRepo.GetAppointmentByID(ctx, tenantID, appointmentID)
 	if err != nil {
-		return err
+		return fmt.Errorf("falha ao buscar agendamento para reenfileirar sync: %w", err)
 	}
 
 	cfg, err := s.repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
 	if err != nil {
-		return err
+		return fmt.Errorf("falha ao consultar configuração do Google Calendar: %w", err)
 	}
 	if cfg == nil || cfg.Status != domain.GoogleCalendarStatusConnected {
 		if cfg != nil && cfg.Status == domain.GoogleCalendarStatusExpired {
@@ -523,7 +557,10 @@ func (s *GoogleCalendarService) RetryAppointmentSync(ctx context.Context, tenant
 		action = domain.CalendarSyncActionDelete
 	} else {
 		syncRec, err := s.repo.GetAppointmentCalendarSync(ctx, tenantID, appointmentID, domain.CalendarProviderGoogle)
-		if err == nil && (syncRec == nil || syncRec.ExternalEventID == "" || syncRec.SyncStatus == domain.CalendarSyncStatusDeleted) {
+		if err != nil {
+			return fmt.Errorf("falha ao consultar estado de sincronização do agendamento: %w", err)
+		}
+		if syncRec == nil || syncRec.ExternalEventID == "" || syncRec.SyncStatus == domain.CalendarSyncStatusDeleted {
 			action = domain.CalendarSyncActionCreate
 		}
 	}
@@ -531,18 +568,21 @@ func (s *GoogleCalendarService) RetryAppointmentSync(ctx context.Context, tenant
 	if s.enqueuer == nil {
 		return errors.New("fila de processamento indisponível")
 	}
-	return s.enqueuer.EnqueueGoogleCalendarSync(ctx, queue.GoogleCalendarSyncPayload{
+	if err := s.enqueuer.EnqueueGoogleCalendarSync(ctx, queue.GoogleCalendarSyncPayload{
 		TenantID:      tenantID,
 		AppointmentID: appointmentID,
 		Action:        action,
-	})
+	}); err != nil {
+		return fmt.Errorf("falha ao reenfileirar sincronização do Google Calendar: %w", err)
+	}
+	return nil
 }
 
 // SyncAppointment reconcilia o estado atual do agendamento no banco com o Google Calendar de forma idempotente
 func (s *GoogleCalendarService) SyncAppointment(ctx context.Context, tenantID, appointmentID uuid.UUID, action domain.CalendarSyncAction) error {
 	cfg, err := s.repo.GetGoogleCalendarConfigByTenantID(ctx, tenantID)
 	if err != nil {
-		return err
+		return fmt.Errorf("falha ao consultar configuração do Google Calendar: %w", err)
 	}
 	if cfg == nil || !cfg.IsEnabled || cfg.Status != domain.GoogleCalendarStatusConnected {
 		return nil
@@ -553,12 +593,12 @@ func (s *GoogleCalendarService) SyncAppointment(ctx context.Context, tenantID, a
 		if errors.Is(err, domain.ErrAppointmentNotFound) {
 			return nil
 		}
-		return err
+		return fmt.Errorf("falha ao consultar agendamento para sync: %w", err)
 	}
 
 	syncRec, err := s.repo.GetAppointmentCalendarSync(ctx, tenantID, appointmentID, domain.CalendarProviderGoogle)
 	if err != nil {
-		return err
+		return fmt.Errorf("falha ao consultar vínculo de sincronização do agendamento: %w", err)
 	}
 	if syncRec == nil {
 		syncRec = &domain.AppointmentCalendarSync{
@@ -570,6 +610,25 @@ func (s *GoogleCalendarService) SyncAppointment(ctx context.Context, tenantID, a
 		}
 	}
 
+	// Agendamento já finalizado (COMPLETED / NO_SHOW): limpa eventual falha antiga sem reenviar evento
+	if apt.Status != domain.StatusCancelled && apt.Status != domain.StatusConfirmed && apt.Status != domain.StatusPending {
+		if syncRec.SyncStatus == domain.CalendarSyncStatusFailed {
+			now := time.Now()
+			if syncRec.ExternalEventID != "" {
+				syncRec.SyncStatus = domain.CalendarSyncStatusSynced
+			} else {
+				syncRec.SyncStatus = domain.CalendarSyncStatusDeleted
+			}
+			syncRec.LastError = ""
+			syncRec.LastSyncedAt = &now
+			if saveErr := s.repo.UpsertAppointmentCalendarSync(ctx, syncRec); saveErr != nil {
+				log.Printf("⚠️ [GoogleCalendarService] Falha ao limpar status FAILED de agendamento finalizado (tenant=%s apt=%s): %v",
+					tenantID, appointmentID, saveErr)
+			}
+		}
+		return nil
+	}
+
 	accessToken, err := s.GetValidAccessToken(ctx, tenantID)
 	if err != nil {
 		return s.recordSyncFailure(ctx, cfg, syncRec, action, err)
@@ -578,10 +637,6 @@ func (s *GoogleCalendarService) SyncAppointment(ctx context.Context, tenantID, a
 	// Reconciliação exclusivamente pelo estado atual persistido no DB (evita que task DELETE atrasada apague evento reconfirmado)
 	if apt.Status == domain.StatusCancelled {
 		return s.syncDeletion(ctx, cfg, syncRec, accessToken)
-	}
-
-	if apt.Status != domain.StatusConfirmed && apt.Status != domain.StatusPending {
-		return nil
 	}
 
 	return s.syncUpsert(ctx, cfg, syncRec, apt, accessToken, action)
@@ -600,7 +655,10 @@ func (s *GoogleCalendarService) syncDeletion(
 			syncRec.LastAction = domain.CalendarSyncActionDelete
 			syncRec.LastError = ""
 			syncRec.LastSyncedAt = &now
-			_ = s.repo.UpsertAppointmentCalendarSync(ctx, syncRec)
+			if saveErr := s.repo.UpsertAppointmentCalendarSync(ctx, syncRec); saveErr != nil {
+				log.Printf("⚠️ [GoogleCalendarService] Falha ao limpar status FAILED em exclusão já concluída (tenant=%s apt=%s): %v",
+					cfg.TenantID, syncRec.AppointmentID, saveErr)
+			}
 		}
 		return nil
 	}
@@ -613,14 +671,9 @@ func (s *GoogleCalendarService) syncDeletion(
 		calID = "primary"
 	}
 
-	err := s.provider.DeleteEvent(ctx, accessToken, calID, syncRec.ExternalEventID)
-	if errors.Is(err, googlecalendar.ErrTokenUnauthorized) {
-		newToken, refreshErr := s.getAccessToken(ctx, cfg.TenantID, true)
-		if refreshErr != nil {
-			return s.recordSyncFailure(ctx, cfg, syncRec, domain.CalendarSyncActionDelete, refreshErr)
-		}
-		err = s.provider.DeleteEvent(ctx, newToken, calID, syncRec.ExternalEventID)
-	}
+	err := s.callWithTokenRefresh(ctx, cfg.TenantID, accessToken, func(token string) error {
+		return s.provider.DeleteEvent(ctx, token, calID, syncRec.ExternalEventID)
+	})
 	if err != nil {
 		return s.recordSyncFailure(ctx, cfg, syncRec, domain.CalendarSyncActionDelete, err)
 	}
@@ -632,12 +685,13 @@ func (s *GoogleCalendarService) syncDeletion(
 	syncRec.LastError = ""
 	syncRec.LastSyncedAt = &now
 	if err := s.repo.UpsertAppointmentCalendarSync(ctx, syncRec); err != nil {
-		return err
+		return fmt.Errorf("falha ao persistir vínculo de exclusão no Google Calendar: %w", err)
 	}
 
-	cfg.LastSyncAt = &now
-	cfg.LastError = ""
-	return s.repo.UpsertGoogleCalendarConfig(ctx, cfg)
+	if err := s.repo.UpdateGoogleCalendarSyncMeta(ctx, cfg.TenantID, &now, ""); err != nil {
+		return fmt.Errorf("falha ao atualizar metadados de sincronização do tenant: %w", err)
+	}
+	return nil
 }
 
 func (s *GoogleCalendarService) syncUpsert(
@@ -690,14 +744,11 @@ func (s *GoogleCalendarService) syncUpsert(
 		return createdID, domain.CalendarSyncActionCreate, err
 	}
 
-	finalEventID, effectiveAction, err := runUpsert(accessToken)
-	if errors.Is(err, googlecalendar.ErrTokenUnauthorized) {
-		newToken, refreshErr := s.getAccessToken(ctx, cfg.TenantID, true)
-		if refreshErr != nil {
-			return s.recordSyncFailure(ctx, cfg, syncRec, action, refreshErr)
-		}
-		finalEventID, effectiveAction, err = runUpsert(newToken)
-	}
+	err := s.callWithTokenRefresh(ctx, cfg.TenantID, accessToken, func(token string) error {
+		var opErr error
+		finalEventID, effectiveAction, opErr = runUpsert(token)
+		return opErr
+	})
 	if err != nil {
 		return s.recordSyncFailure(ctx, cfg, syncRec, action, err)
 	}
@@ -711,12 +762,30 @@ func (s *GoogleCalendarService) syncUpsert(
 	syncRec.LastError = ""
 	syncRec.LastSyncedAt = &now
 	if err := s.repo.UpsertAppointmentCalendarSync(ctx, syncRec); err != nil {
-		return err
+		return fmt.Errorf("falha ao persistir vínculo de sincronização no Google Calendar: %w", err)
 	}
 
-	cfg.LastSyncAt = &now
-	cfg.LastError = ""
-	return s.repo.UpsertGoogleCalendarConfig(ctx, cfg)
+	if err := s.repo.UpdateGoogleCalendarSyncMeta(ctx, cfg.TenantID, &now, ""); err != nil {
+		return fmt.Errorf("falha ao atualizar metadados de sincronização do tenant: %w", err)
+	}
+	return nil
+}
+
+func (s *GoogleCalendarService) callWithTokenRefresh(
+	ctx context.Context,
+	tenantID uuid.UUID,
+	initialToken string,
+	fn func(token string) error,
+) error {
+	err := fn(initialToken)
+	if !errors.Is(err, googlecalendar.ErrTokenUnauthorized) {
+		return err
+	}
+	newToken, refreshErr := s.getAccessToken(ctx, tenantID, true)
+	if refreshErr != nil {
+		return refreshErr
+	}
+	return fn(newToken)
 }
 
 func (s *GoogleCalendarService) createWithConflictRecovery(
@@ -743,12 +812,17 @@ func (s *GoogleCalendarService) recordSyncFailure(
 	syncRec.LastAction = action
 	syncRec.AttemptCount++
 	syncRec.LastError = syncErr.Error()
-	_ = s.repo.UpsertAppointmentCalendarSync(ctx, syncRec)
+	if saveErr := s.repo.UpsertAppointmentCalendarSync(ctx, syncRec); saveErr != nil {
+		log.Printf("⚠️ [GoogleCalendarService] Falha ao registrar erro de sincronização do agendamento (tenant=%s apt=%s): %v",
+			syncRec.TenantID, syncRec.AppointmentID, saveErr)
+	}
 
-	// Atualiza LastError do tenant apenas se não for reload de expiração já gravado
+	// Atualiza LastError do tenant apenas se não for erro de expiração já persistido
 	if cfg != nil && !errors.Is(syncErr, domain.ErrGoogleCalendarAuthExpired) {
-		cfg.LastError = syncErr.Error()
-		_ = s.repo.UpsertGoogleCalendarConfig(ctx, cfg)
+		if metaErr := s.repo.UpdateGoogleCalendarSyncMeta(ctx, cfg.TenantID, nil, syncErr.Error()); metaErr != nil {
+			log.Printf("⚠️ [GoogleCalendarService] Falha ao atualizar last_error do tenant (tenant=%s): %v",
+				cfg.TenantID, metaErr)
+		}
 	}
 
 	if errors.Is(syncErr, domain.ErrGoogleCalendarAuthExpired) {
@@ -893,4 +967,26 @@ func deterministicGoogleEventID(appointmentID uuid.UUID) string {
 
 func newRandomGoogleEventID() string {
 	return "af" + strings.ReplaceAll(uuid.NewString(), "-", "")
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateCalendarID(calID string) error {
+	if calID == "." || calID == ".." {
+		return fmt.Errorf("%w: %q não é permitido", domain.ErrInvalidCalendarID, calID)
+	}
+	if strings.ContainsAny(calID, `/\`) {
+		return fmt.Errorf("%w: não pode conter '/' ou '\\'", domain.ErrInvalidCalendarID)
+	}
+	if hasControlChars(calID) {
+		return fmt.Errorf("%w: contém caracteres de controle", domain.ErrInvalidCalendarID)
+	}
+	return nil
 }

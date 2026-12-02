@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -259,4 +260,121 @@ func TestEventsCRUD_AndIdempotentStatusCodes(t *testing.T) {
 	if err := client.DeleteEvent(ctx, "tok", "primary", "gone-410"); err != nil {
 		t.Fatalf("DeleteEvent 410 deveria ser idempotente, obteve: %v", err)
 	}
+}
+
+func TestListCalendars_PaginationAndPageLimit(t *testing.T) {
+	t.Run("paginação com nextPageToken combina resultados de múltiplas páginas", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/users/me/calendarList" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			switch r.URL.Query().Get("pageToken") {
+			case "":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"nextPageToken": "page-2",
+					"items": []map[string]interface{}{
+						{"id": "primary", "summary": "Principal", "primary": true, "accessRole": "owner"},
+						{"id": "ro-cal", "summary": "Somente Leitura", "primary": false, "accessRole": "reader"},
+					},
+				})
+			case "page-2":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"items": []map[string]interface{}{
+						{"id": "team-2", "summary": "Equipe 2", "primary": false, "accessRole": "writer"},
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+
+		client := googlecalendar.NewClientWithEndpoints(googlecalendar.Endpoints{CalendarAPIBaseURL: srv.URL})
+		cals, err := client.ListCalendars(context.Background(), "acc")
+		if err != nil {
+			t.Fatalf("ListCalendars paginado falhou: %v", err)
+		}
+		if len(cals) != 2 || cals[0].ID != "primary" || cals[1].ID != "team-2" {
+			t.Fatalf("calendários paginados inesperados: %+v", cals)
+		}
+	})
+
+	t.Run("erro quando paginação excede limite máximo de páginas", func(t *testing.T) {
+		pageCalls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			pageCalls++
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"nextPageToken": fmt.Sprintf("page-%d", pageCalls+1),
+				"items": []map[string]interface{}{
+					{"id": fmt.Sprintf("cal-%d", pageCalls), "summary": "Cal", "accessRole": "owner"},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		client := googlecalendar.NewClientWithEndpoints(googlecalendar.Endpoints{CalendarAPIBaseURL: srv.URL})
+		_, err := client.ListCalendars(context.Background(), "acc")
+		if err == nil || !strings.Contains(err.Error(), "limite máximo de páginas") {
+			t.Fatalf("esperava erro de limite máximo de páginas, obteve: %v", err)
+		}
+		if pageCalls != 20 {
+			t.Fatalf("esperava exatamente 20 requisições até abortar, obteve %d", pageCalls)
+		}
+	})
+}
+
+func TestClient_UnauthorizedAndBodySizeLimit(t *testing.T) {
+	t.Run("401 retorna ErrTokenUnauthorized em todos os endpoints protegidos", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":401,"message":"Invalid Credentials"}}`))
+		}))
+		defer srv.Close()
+
+		client := googlecalendar.NewClientWithEndpoints(googlecalendar.Endpoints{
+			UserInfoURL:        srv.URL + "/userinfo",
+			CalendarAPIBaseURL: srv.URL,
+		})
+		ctx := context.Background()
+		input := domain.CalendarEventInput{
+			EventID: "af123456",
+			Summary: "Corte",
+			StartAt: time.Now(),
+			EndAt:   time.Now().Add(30 * time.Minute),
+		}
+
+		if _, err := client.GetUserEmail(ctx, "bad"); !errors.Is(err, googlecalendar.ErrTokenUnauthorized) {
+			t.Errorf("GetUserEmail: esperava ErrTokenUnauthorized, obteve %v", err)
+		}
+		if _, err := client.ListCalendars(ctx, "bad"); !errors.Is(err, googlecalendar.ErrTokenUnauthorized) {
+			t.Errorf("ListCalendars: esperava ErrTokenUnauthorized, obteve %v", err)
+		}
+		if _, err := client.CreateEvent(ctx, "bad", "primary", input); !errors.Is(err, googlecalendar.ErrTokenUnauthorized) {
+			t.Errorf("CreateEvent: esperava ErrTokenUnauthorized, obteve %v", err)
+		}
+		if _, err := client.UpdateEvent(ctx, "bad", "primary", "evt-1", input); !errors.Is(err, googlecalendar.ErrTokenUnauthorized) {
+			t.Errorf("UpdateEvent: esperava ErrTokenUnauthorized, obteve %v", err)
+		}
+		if err := client.DeleteEvent(ctx, "bad", "primary", "evt-1"); !errors.Is(err, googlecalendar.ErrTokenUnauthorized) {
+			t.Errorf("DeleteEvent: esperava ErrTokenUnauthorized, obteve %v", err)
+		}
+	})
+
+	t.Run("resposta acima de 2 MiB é rejeitada pelo LimitReader", func(t *testing.T) {
+		oversized := strings.Repeat("a", (2<<20)+128)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(oversized))
+		}))
+		defer srv.Close()
+
+		client := googlecalendar.NewClientWithEndpoints(googlecalendar.Endpoints{
+			CalendarAPIBaseURL: srv.URL,
+		})
+		_, err := client.ListCalendars(context.Background(), "tok")
+		if err == nil || !strings.Contains(err.Error(), "excedeu o limite") {
+			t.Fatalf("esperava erro de corpo excedendo limite de 2 MiB, obteve %v", err)
+		}
+	})
 }

@@ -366,6 +366,7 @@ type OAuthTokenResponse struct {
 type GoogleCalendarRepository interface {
 	GetGoogleCalendarConfigByTenantID(ctx context.Context, tenantID uuid.UUID) (*TenantGoogleCalendarConfig, error)
 	UpsertGoogleCalendarConfig(ctx context.Context, cfg *TenantGoogleCalendarConfig) error
+	UpdateGoogleCalendarSyncMeta(ctx context.Context, tenantID uuid.UUID, lastSyncAt *time.Time, lastError string) error
 	GetAppointmentCalendarSync(ctx context.Context, tenantID, appointmentID uuid.UUID, provider CalendarSyncProvider) (*AppointmentCalendarSync, error)
 	UpsertAppointmentCalendarSync(ctx context.Context, syncRec *AppointmentCalendarSync) error
 	ListFailedCalendarSyncs(ctx context.Context, tenantID uuid.UUID, provider CalendarSyncProvider) ([]AppointmentCalendarSync, error)

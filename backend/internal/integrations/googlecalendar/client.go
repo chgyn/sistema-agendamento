@@ -21,6 +21,9 @@ const (
 	defaultOAuthRevokeURL     = "https://oauth2.googleapis.com/revoke"
 	defaultUserInfoURL        = "https://www.googleapis.com/oauth2/v2/userinfo"
 	defaultCalendarAPIBaseURL = "https://www.googleapis.com/calendar/v3"
+
+	maxResponseBodyBytes int64 = 2 << 20 // 2 MiB
+	maxCalendarPages           = 20
 )
 
 var (
@@ -178,7 +181,7 @@ func (c *Client) postTokenForm(ctx context.Context, form url.Values) (*domain.OA
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readLimitedBody(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("falha ao ler resposta OAuth Google: %w", err)
 	}
@@ -224,37 +227,27 @@ func (c *Client) RevokeToken(ctx context.Context, token string) error {
 	}
 	defer resp.Body.Close()
 
+	body, readErr := readLimitedBody(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
+		if readErr != nil {
+			return fmt.Errorf("erro ao revogar token Google (HTTP %d): %w", resp.StatusCode, readErr)
+		}
 		return fmt.Errorf("erro ao revogar token Google (HTTP %d): %s", resp.StatusCode, string(body))
+	}
+	if readErr != nil {
+		return fmt.Errorf("falha ao ler resposta de revogação Google: %w", readErr)
 	}
 	return nil
 }
 
 // GetUserEmail retorna o e-mail da conta Google autenticada
 func (c *Client) GetUserEmail(ctx context.Context, accessToken string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.userInfoURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-
-	resp, err := c.httpClient.Do(req)
+	statusCode, body, err := c.doAuthorizedRequest(ctx, http.MethodGet, c.userInfoURL, accessToken, nil, "")
 	if err != nil {
 		return "", fmt.Errorf("falha ao buscar perfil Google: %w", err)
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		return "", fmt.Errorf("%w: %s", ErrTokenUnauthorized, string(body))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("erro ao buscar e-mail Google (HTTP %d): %s", resp.StatusCode, string(body))
+	if statusCode < 200 || statusCode >= 300 {
+		return "", fmt.Errorf("erro ao buscar e-mail Google (HTTP %d): %s", statusCode, string(body))
 	}
 
 	var info struct {
@@ -271,34 +264,18 @@ func (c *Client) ListCalendars(ctx context.Context, accessToken string) ([]domai
 	var result []domain.GoogleCalendarItemDTO
 	pageToken := ""
 
-	for {
+	for page := 0; page < maxCalendarPages; page++ {
 		endpoint := c.calendarAPIBaseURL + "/users/me/calendarList"
 		if pageToken != "" {
 			endpoint += "?pageToken=" + url.QueryEscape(pageToken)
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+accessToken)
-
-		resp, err := c.httpClient.Do(req)
+		statusCode, body, err := c.doAuthorizedRequest(ctx, http.MethodGet, endpoint, accessToken, nil, "")
 		if err != nil {
 			return nil, fmt.Errorf("falha ao listar calendários Google: %w", err)
 		}
-
-		body, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if readErr != nil {
-			return nil, readErr
-		}
-
-		if resp.StatusCode == http.StatusUnauthorized {
-			return nil, fmt.Errorf("%w: %s", ErrTokenUnauthorized, string(body))
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, parseGoogleAPIError("listar calendários", resp.StatusCode, body)
+		if statusCode < 200 || statusCode >= 300 {
+			return nil, parseGoogleAPIError("listar calendários", statusCode, body)
 		}
 
 		var listResp struct {
@@ -326,12 +303,12 @@ func (c *Client) ListCalendars(ctx context.Context, accessToken string) ([]domai
 		}
 
 		if listResp.NextPageToken == "" {
-			break
+			return result, nil
 		}
 		pageToken = listResp.NextPageToken
 	}
 
-	return result, nil
+	return nil, fmt.Errorf("limite máximo de páginas (%d) excedido ao listar calendários Google", maxCalendarPages)
 }
 
 // CreateEvent cria um evento no Google Calendar com sendUpdates=none
@@ -343,36 +320,20 @@ func (c *Client) CreateEvent(ctx context.Context, accessToken, calendarID string
 	payload := buildGoogleEventPayload(event, true)
 	jsonBody, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("falha ao serializar evento para criação: %w", err)
 	}
 
 	endpoint := fmt.Sprintf("%s/calendars/%s/events?sendUpdates=none", c.calendarAPIBaseURL, url.PathEscape(calendarID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBuffer(jsonBody))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
+	statusCode, body, err := c.doAuthorizedRequest(ctx, http.MethodPost, endpoint, accessToken, bytes.NewBuffer(jsonBody), "application/json")
 	if err != nil {
 		return "", fmt.Errorf("falha ao criar evento no Google Calendar: %w", err)
 	}
-	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode == http.StatusConflict {
+	if statusCode == http.StatusConflict {
 		return "", fmt.Errorf("%w: %s", ErrEventConflict, string(body))
 	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		return "", fmt.Errorf("%w: %s", ErrTokenUnauthorized, string(body))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", parseGoogleAPIError("criar evento", resp.StatusCode, body)
+	if statusCode < 200 || statusCode >= 300 {
+		return "", parseGoogleAPIError("criar evento", statusCode, body)
 	}
 
 	var created googleEventResponse
@@ -394,37 +355,21 @@ func (c *Client) UpdateEvent(ctx context.Context, accessToken, calendarID, event
 	payload := buildGoogleEventPayload(event, false)
 	jsonBody, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("falha ao serializar evento para atualização: %w", err)
 	}
 
 	endpoint := fmt.Sprintf("%s/calendars/%s/events/%s?sendUpdates=none",
 		c.calendarAPIBaseURL, url.PathEscape(calendarID), url.PathEscape(eventID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewBuffer(jsonBody))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
+	statusCode, body, err := c.doAuthorizedRequest(ctx, http.MethodPatch, endpoint, accessToken, bytes.NewBuffer(jsonBody), "application/json")
 	if err != nil {
 		return "", fmt.Errorf("falha ao atualizar evento no Google Calendar: %w", err)
 	}
-	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
+	if statusCode == http.StatusNotFound || statusCode == http.StatusGone {
+		return "", fmt.Errorf("%w (HTTP %d): %s", ErrEventNotFound, statusCode, string(body))
 	}
-
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return "", fmt.Errorf("%w (HTTP %d): %s", ErrEventNotFound, resp.StatusCode, string(body))
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		return "", fmt.Errorf("%w: %s", ErrTokenUnauthorized, string(body))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", parseGoogleAPIError("atualizar evento", resp.StatusCode, body)
+	if statusCode < 200 || statusCode >= 300 {
+		return "", parseGoogleAPIError("atualizar evento", statusCode, body)
 	}
 
 	var updated googleEventResponse
@@ -448,28 +393,64 @@ func (c *Client) DeleteEvent(ctx context.Context, accessToken, calendarID, event
 
 	endpoint := fmt.Sprintf("%s/calendars/%s/events/%s?sendUpdates=none",
 		c.calendarAPIBaseURL, url.PathEscape(calendarID), url.PathEscape(eventID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-
-	resp, err := c.httpClient.Do(req)
+	statusCode, body, err := c.doAuthorizedRequest(ctx, http.MethodDelete, endpoint, accessToken, nil, "")
 	if err != nil {
 		return fmt.Errorf("falha ao remover evento no Google Calendar: %w", err)
 	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone ||
-		resp.StatusCode == http.StatusNoContent || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+	if statusCode == http.StatusNotFound || statusCode == http.StatusGone ||
+		statusCode == http.StatusNoContent || (statusCode >= 200 && statusCode < 300) {
 		return nil
 	}
 
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("%w: %s", ErrTokenUnauthorized, string(body))
+	return parseGoogleAPIError("remover evento", statusCode, body)
+}
+
+func (c *Client) doAuthorizedRequest(
+	ctx context.Context,
+	method string,
+	endpoint string,
+	accessToken string,
+	payload io.Reader,
+	contentType string,
+) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, payload)
+	if err != nil {
+		return 0, nil, fmt.Errorf("falha ao criar requisição HTTP: %w", err)
 	}
-	return parseGoogleAPIError("remover evento", resp.StatusCode, body)
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("falha de comunicação HTTP: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := readLimitedBody(resp.Body)
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return resp.StatusCode, body, fmt.Errorf("%w: %s", ErrTokenUnauthorized, string(body))
+	}
+
+	return resp.StatusCode, body, nil
+}
+
+func readLimitedBody(r io.Reader) ([]byte, error) {
+	lr := io.LimitReader(r, maxResponseBodyBytes+1)
+	body, err := io.ReadAll(lr)
+	if err != nil {
+		return nil, fmt.Errorf("falha ao ler corpo da resposta: %w", err)
+	}
+	if int64(len(body)) > maxResponseBodyBytes {
+		return nil, fmt.Errorf("resposta da API Google excedeu o limite máximo de %d bytes", maxResponseBodyBytes)
+	}
+	return body, nil
 }
 
 func buildGoogleEventPayload(event domain.CalendarEventInput, includeID bool) googleEventPayload {

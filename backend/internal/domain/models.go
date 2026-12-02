@@ -61,6 +61,7 @@ var (
 	ErrGoogleCalendarNotConnected  = errors.New("conta do Google Calendar não está conectada")
 	ErrGoogleCalendarAuthExpired   = errors.New("autorização do Google Calendar expirada ou revogada; reconecte sua conta")
 	ErrInvalidOAuthState           = errors.New("estado OAuth inválido ou expirado")
+	ErrInvalidCalendarID           = errors.New("identificador de calendário inválido")
 )
 
 // PlanBillingCycle periodicidade comercial suportada pelo Asaas

@@ -64,9 +64,26 @@ func (h *GoogleCalendarHandler) Callback(c *gin.Context) {
 	c.Redirect(http.StatusFound, h.buildFrontendRedirect("connected", ""))
 }
 
+func (h *GoogleCalendarHandler) resolveTenant(c *gin.Context) (uuid.UUID, bool) {
+	tenantID, err := middleware.ResolveTenantID(c)
+	if err != nil {
+		if errors.Is(err, domain.ErrTenantNotFound) {
+			response.Error(c, http.StatusUnauthorized, err.Error())
+			return uuid.Nil, false
+		}
+		response.Error(c, http.StatusBadRequest, "Parâmetro tenant_id inválido")
+		return uuid.Nil, false
+	}
+	if tenantID == uuid.Nil {
+		response.Error(c, http.StatusBadRequest, "Informe o parâmetro tenant_id para operar como administrador global")
+		return uuid.Nil, false
+	}
+	return tenantID, true
+}
+
 // GetStatus retorna o status e configurações (sem segredos) do Google Calendar para o tenant
 func (h *GoogleCalendarHandler) GetStatus(c *gin.Context) {
-	tenantID, ok := resolveTenantID(c)
+	tenantID, ok := h.resolveTenant(c)
 	if !ok {
 		return
 	}
@@ -82,12 +99,16 @@ func (h *GoogleCalendarHandler) GetStatus(c *gin.Context) {
 
 // GetAuthURL gera a URL de consentimento OAuth 2.0 para conectar a conta Google do tenant
 func (h *GoogleCalendarHandler) GetAuthURL(c *gin.Context) {
-	tenantID, ok := resolveTenantID(c)
+	tenantID, ok := h.resolveTenant(c)
 	if !ok {
 		return
 	}
 
-	userID, _ := middleware.GetUserID(c)
+	userID, ok := middleware.GetUserID(c)
+	if !ok || userID == uuid.Nil {
+		response.Error(c, http.StatusUnauthorized, "Usuário não identificado no contexto da sessão")
+		return
+	}
 	authURL, err := h.svc.GetAuthURL(c.Request.Context(), tenantID, userID)
 	if err != nil {
 		if errors.Is(err, domain.ErrGoogleCalendarNotConfigured) {
@@ -103,7 +124,7 @@ func (h *GoogleCalendarHandler) GetAuthURL(c *gin.Context) {
 
 // ListCalendars lista os calendários graváveis da conta Google conectada
 func (h *GoogleCalendarHandler) ListCalendars(c *gin.Context) {
-	tenantID, ok := resolveTenantID(c)
+	tenantID, ok := h.resolveTenant(c)
 	if !ok {
 		return
 	}
@@ -126,7 +147,7 @@ func (h *GoogleCalendarHandler) ListCalendars(c *gin.Context) {
 
 // UpdateSettings atualiza credenciais BYOK, calendário selecionado e toggle de sincronização
 func (h *GoogleCalendarHandler) UpdateSettings(c *gin.Context) {
-	tenantID, ok := resolveTenantID(c)
+	tenantID, ok := h.resolveTenant(c)
 	if !ok {
 		return
 	}
@@ -139,7 +160,9 @@ func (h *GoogleCalendarHandler) UpdateSettings(c *gin.Context) {
 
 	updated, err := h.svc.UpdateSettings(c.Request.Context(), tenantID, dto)
 	if err != nil {
-		if errors.Is(err, domain.ErrGoogleCalendarNotConnected) || errors.Is(err, domain.ErrGoogleCalendarNotConfigured) {
+		if errors.Is(err, domain.ErrGoogleCalendarNotConnected) ||
+			errors.Is(err, domain.ErrGoogleCalendarNotConfigured) ||
+			errors.Is(err, domain.ErrInvalidCalendarID) {
 			response.Error(c, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -152,7 +175,7 @@ func (h *GoogleCalendarHandler) UpdateSettings(c *gin.Context) {
 
 // Disconnect desconecta a conta Google mantendo as credenciais OAuth BYOK configuradas
 func (h *GoogleCalendarHandler) Disconnect(c *gin.Context) {
-	tenantID, ok := resolveTenantID(c)
+	tenantID, ok := h.resolveTenant(c)
 	if !ok {
 		return
 	}
@@ -167,7 +190,7 @@ func (h *GoogleCalendarHandler) Disconnect(c *gin.Context) {
 
 // ListFailures lista agendamentos com falha de sincronização no tenant
 func (h *GoogleCalendarHandler) ListFailures(c *gin.Context) {
-	tenantID, ok := resolveTenantID(c)
+	tenantID, ok := h.resolveTenant(c)
 	if !ok {
 		return
 	}
@@ -183,7 +206,7 @@ func (h *GoogleCalendarHandler) ListFailures(c *gin.Context) {
 
 // RetrySync reenfileira manualmente a sincronização de um agendamento do tenant
 func (h *GoogleCalendarHandler) RetrySync(c *gin.Context) {
-	tenantID, ok := resolveTenantID(c)
+	tenantID, ok := h.resolveTenant(c)
 	if !ok {
 		return
 	}
