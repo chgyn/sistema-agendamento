@@ -202,6 +202,7 @@ npm run build
 
 - [Instalação em VPS (Docker, Caddy, domínio e HTTPS)](docs/INSTALL.md)
 - [Deploy, operação, backup e troubleshooting](docs/DEPLOY.md)
+- [Módulo de Integração Google Calendar (OAuth 2.0 BYOK)](docs/MODULO_GOOGLE_CALENDAR.md)
 - [Módulo de WhatsApp, WUZAPI & Atendimento com IA](docs/MODULO_WHATSAPP_WUZAPI_E_IA.md)
 - [Módulo de Planos & Assinaturas Asaas](docs/MODULO_PLANOS_E_ASSINATURAS_ASAAS.md)
 - [Arquitetura, Concorrência & Catálogo de APIs](docs/ARQUITETURA_E_API.md)
